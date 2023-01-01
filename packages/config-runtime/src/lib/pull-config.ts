@@ -1,0 +1,305 @@
+import {
+	type BranchTuning,
+	type BucketAccessLevel,
+	type ComputeSettings,
+	type Config,
+	createNeonApiFromOptions,
+	ErrorCode,
+	type NeonApi,
+	type NeonBranchSnapshot,
+	type NeonBucketSnapshot,
+	type NeonDatabaseSnapshot,
+	type NeonEndpointSnapshot,
+	type NeonFunctionSnapshot,
+	type NeonProjectSnapshot,
+	PlatformError,
+} from "@neondatabase/config";
+
+export interface PullConfigOptions {
+	/** Neon project id (`<project>`). Required — the API addresses branches by project. */
+	projectId: string;
+	/** Neon branch id (`br-…`). Required. Resolve names to ids before calling. */
+	branchId: string;
+	/** Neon API key. Falls back to `NEON_API_KEY` / neonctl credentials. */
+	apiKey?: string;
+	/** Inject a custom NeonApi adapter (primarily for tests). */
+	api?: NeonApi;
+}
+
+/**
+ * Live Preview-feature state read back from a branch. Surfaced alongside `config` rather
+ * than inside it because functions cannot round-trip: the remote only knows the deployed
+ * bundle, not the local `source` path a {@link FunctionConfig} requires, so a pulled
+ * function is reported as `{ slug, name }` (no `source`).
+ */
+export interface PulledPreview {
+	buckets: Array<{ name: string; access: BucketAccessLevel }>;
+	functions: Array<{ slug: string; name: string }>;
+	aiGatewayEnabled: boolean;
+}
+
+export interface PulledBranchConfig {
+	project: {
+		id: string;
+		name: string;
+		region: string;
+		pgVersion: number;
+		orgId?: string;
+	};
+	branch: {
+		id: string;
+		name: string;
+		parent?: string;
+		isDefault: boolean;
+		protected: boolean;
+		expiresAt?: string;
+	};
+	/**
+	 * The branch's live state expressed as a {@link Config}: static `auth` / `dataApi`
+	 * toggles plus a `branch` closure carrying the branch's lifecycle/compute tuning.
+	 * Preview functions/buckets are reported separately in {@link PulledBranchConfig.preview}
+	 * because functions cannot round-trip (the remote has no `source` path).
+	 */
+	config: Config;
+	/**
+	 * Live Preview-feature state, when the branch has any buckets/functions or an enabled
+	 * AI Gateway. Omitted entirely when there is nothing to report.
+	 */
+	preview?: PulledPreview;
+}
+
+export async function pullConfig(
+	options: PullConfigOptions,
+): Promise<PulledBranchConfig> {
+	const api = options.api ?? createApiFromOptions(options);
+	const projectId = options.projectId;
+	const project = await api.getProject(projectId);
+	const [branches, endpoints] = await Promise.all([
+		api.listBranches(projectId),
+		api.listEndpoints(projectId),
+	]);
+	const branch = resolveBranch(options.branchId, branches);
+	const endpoint = endpoints.find(
+		(ep) => ep.type === "read_write" && ep.branchId === branch.id,
+	);
+
+	// Data API is enabled per branch + database, so resolve a database to probe.
+	const databases = await api.listBranchDatabases(projectId, branch.id);
+	const probeDatabase = pickProbeDatabase(databases);
+
+	// Preview reads degrade to "none / disabled" when the feature isn't available for the
+	// project/region. `pullConfig` mirrors the branch for env resolution (`neon dev`,
+	// `neon env pull`) and `inspect` — an unavailable Preview feature should not break those
+	// (env comes from auth/dataApi/postgres). `pushConfig` is the place that fails on an
+	// unavailable feature, and only when the policy declares it.
+	const [buckets, functions, aiGatewayEnabled, auth, dataApi] =
+		await Promise.all([
+			degradeUnavailable(
+				() => api.listBranchBuckets(projectId, branch.id),
+				[],
+			),
+			degradeUnavailable(
+				() => api.listBranchFunctions(projectId, branch.id),
+				[],
+			),
+			degradeUnavailable(
+				() => api.getAiGatewayEnabled(projectId, branch.id),
+				false,
+			),
+			api.getNeonAuth(projectId, branch.id),
+			probeDatabase
+				? api.getNeonDataApi(projectId, branch.id, probeDatabase)
+				: Promise.resolve(null),
+		]);
+
+	return buildPulledBranchConfig(project, branch, branches, endpoint, {
+		buckets,
+		functions,
+		aiGatewayEnabled,
+		authEnabled: auth !== null,
+		dataApiEnabled: dataApi !== null,
+	});
+}
+
+/**
+ * Pick the database to probe for a Data API integration. Data API is enabled per
+ * branch + database; for read-back we only need to know whether *any* database has it
+ * on, so prefer the conventional default (`neondb`) and otherwise fall back to the first
+ * database. Returns `undefined` when the branch has no databases.
+ */
+function pickProbeDatabase(
+	databases: NeonDatabaseSnapshot[],
+): string | undefined {
+	if (databases.length === 0) return undefined;
+	const byName = databases.find((d) => d.name === "neondb");
+	if (byName) return byName.name;
+	return databases[0].name;
+}
+
+/**
+ * Run a Preview-feature read, returning `fallback` if the feature is unavailable for the
+ * project/region (a {@link ErrorCode.FeatureUnavailable} from the adapter). Other errors
+ * propagate. Used by `pullConfig` so a branch without a Preview feature still mirrors
+ * cleanly for env resolution / `inspect`, rather than aborting on an unrelated capability.
+ */
+async function degradeUnavailable<T>(
+	read: () => Promise<T>,
+	fallback: T,
+): Promise<T> {
+	try {
+		return await read();
+	} catch (err) {
+		if (
+			err instanceof PlatformError &&
+			err.code === ErrorCode.FeatureUnavailable
+		) {
+			return fallback;
+		}
+		throw err;
+	}
+}
+
+function createApiFromOptions(options: PullConfigOptions): NeonApi {
+	return createNeonApiFromOptions("pullConfig", {
+		...(options.apiKey ? { apiKey: options.apiKey } : {}),
+	});
+}
+
+export function buildPulledBranchConfig(
+	project: NeonProjectSnapshot,
+	branch: NeonBranchSnapshot,
+	branches: NeonBranchSnapshot[],
+	endpoint: NeonEndpointSnapshot | undefined,
+	previewState?: {
+		buckets: NeonBucketSnapshot[];
+		functions: NeonFunctionSnapshot[];
+		aiGatewayEnabled: boolean;
+		/** Whether a Neon Auth integration is enabled on the branch. */
+		authEnabled?: boolean;
+		/** Whether a Neon Data API integration is enabled on the branch. */
+		dataApiEnabled?: boolean;
+	},
+): PulledBranchConfig {
+	const parent = branch.parentId
+		? branches.find((b) => b.id === branch.parentId)
+		: undefined;
+	// Auth/Data API are static top-level toggles, so a config pulled from a branch with
+	// them enabled round-trips through `resolveConfig` / `fetchEnv` and the matching
+	// secrets get injected. Branch lifecycle/compute is per-branch tuning, so it goes in
+	// the `branch` closure.
+	const tuning: BranchTuning = {};
+	if (parent) tuning.parent = parent.name;
+	// Deliberately NOT emitting `ttl` from `branch.expiresAt`: policy `ttl` is a
+	// creation-time *duration*, while `expiresAt` is an absolute timestamp. Feeding the
+	// timestamp through `parseDuration` (in `resolveConfig`) would throw, breaking
+	// `fetchEnv` / `neon dev` / `neon env pull` for any branch that has a TTL. The expiry
+	// is reported faithfully on `branch.expiresAt` above.
+	if (branch.protected) tuning.protected = true;
+	if (endpoint) {
+		const compute = endpointToComputeSettings(endpoint, project);
+		if (compute) tuning.postgres = { computeSettings: compute };
+	}
+	const config: Config = {
+		...(previewState?.authEnabled ? { auth: true } : {}),
+		...(previewState?.dataApiEnabled ? { dataApi: true } : {}),
+		...(Object.keys(tuning).length > 0 ? { branch: () => tuning } : {}),
+	};
+	const result: PulledBranchConfig = {
+		project: {
+			id: project.id,
+			name: project.name,
+			region: project.regionId,
+			pgVersion: project.pgVersion,
+			...(project.orgId ? { orgId: project.orgId } : {}),
+		},
+		branch: {
+			id: branch.id,
+			name: branch.name,
+			...(parent ? { parent: parent.name } : {}),
+			isDefault: branch.isDefault,
+			protected: branch.protected,
+			...(branch.expiresAt ? { expiresAt: branch.expiresAt } : {}),
+		},
+		config,
+	};
+	const preview = previewState ? buildPulledPreview(previewState) : undefined;
+	if (preview) result.preview = preview;
+	return result;
+}
+
+/**
+ * Reverse-engineer the {@link PulledPreview} from remote snapshots. Returns `undefined` when
+ * the branch has no Preview features so the field can be omitted entirely.
+ */
+function buildPulledPreview(state: {
+	buckets: NeonBucketSnapshot[];
+	functions: NeonFunctionSnapshot[];
+	aiGatewayEnabled: boolean;
+}): PulledPreview | undefined {
+	if (
+		state.buckets.length === 0 &&
+		state.functions.length === 0 &&
+		!state.aiGatewayEnabled
+	) {
+		return undefined;
+	}
+	return {
+		buckets: state.buckets.map((b) => ({
+			name: b.name,
+			access: b.accessLevel,
+		})),
+		functions: state.functions.map((f) => ({
+			slug: f.slug,
+			name: f.name,
+		})),
+		aiGatewayEnabled: state.aiGatewayEnabled,
+	};
+}
+
+function resolveBranch(
+	branchId: string,
+	branches: NeonBranchSnapshot[],
+): NeonBranchSnapshot {
+	const match = branches.find((b) => b.id === branchId);
+	if (match) return match;
+	throw new PlatformError(
+		ErrorCode.BranchNotFound,
+		[
+			`pullConfig: branch id ${JSON.stringify(branchId)} not found on project.`,
+			`Available branches: ${branches.map((b) => `${b.name} (${b.id})`).join(", ") || "(none)"}.`,
+		].join(" "),
+		{
+			details: {
+				branchId,
+				available: branches.map((b) => b.id),
+			},
+		},
+	);
+}
+
+function endpointToComputeSettings(
+	endpoint: NeonEndpointSnapshot,
+	project: NeonProjectSnapshot,
+): ComputeSettings | undefined {
+	const defaults = project.defaultEndpointSettings;
+	const out: ComputeSettings = {};
+	if (
+		endpoint.autoscalingLimitMinCu !== undefined &&
+		endpoint.autoscalingLimitMinCu !== defaults?.autoscalingLimitMinCu
+	) {
+		out.autoscalingLimitMinCu = endpoint.autoscalingLimitMinCu;
+	}
+	if (
+		endpoint.autoscalingLimitMaxCu !== undefined &&
+		endpoint.autoscalingLimitMaxCu !== defaults?.autoscalingLimitMaxCu
+	) {
+		out.autoscalingLimitMaxCu = endpoint.autoscalingLimitMaxCu;
+	}
+	if (
+		endpoint.suspendTimeout !== undefined &&
+		endpoint.suspendTimeout !== defaults?.suspendTimeout
+	) {
+		out.suspendTimeout = endpoint.suspendTimeout;
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}

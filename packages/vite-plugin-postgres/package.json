@@ -1,0 +1,45 @@
+{
+	"name": "@neondatabase/vite-plugin-postgres",
+	"version": "0.8.0",
+	"description": "[DEPRECATED] This package has been renamed to 'vite-plugin-neon-new'. Please use 'vite-plugin-neon-new' instead.",
+	"keywords": [
+		"neon",
+		"database",
+		"postgres",
+		"vite",
+		"deprecated"
+	],
+	"type": "module",
+	"license": "Apache-2.0",
+	"main": "dist/index.js",
+	"types": "dist/index.d.ts",
+	"files": [
+		"README.md",
+		"dist/",
+		"package.json"
+	],
+	"scripts": {
+		"build": "tsc --noEmit && tsdown",
+		"test": "vitest --passWithNoTests",
+		"test:ci": "vitest run --passWithNoTests",
+		"tsc": "tsc"
+	},
+	"devDependencies": {
+		"@types/node": "catalog:",
+		"@vitest/coverage-v8": "3.0.9",
+		"tsdown": "catalog:",
+		"typescript": "catalog:",
+		"vite": "catalog:",
+		"vitest": "catalog:"
+	},
+	"peerDependencies": {
+		"vite": "^6.0.0 || ^7.0.0"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"dependencies": {
+		"vite-plugin-neon-new": "workspace:*"
+	},
+	"deprecated": "This package has been renamed to 'vite-plugin-neon-new'. Please update your dependencies."
+}

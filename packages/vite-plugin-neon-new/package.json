@@ -1,0 +1,46 @@
+{
+	"name": "vite-plugin-neon-new",
+	"version": "0.8.0",
+	"keywords": [
+		"neon",
+		"database",
+		"postgres",
+		"vite",
+		"neon-new"
+	],
+	"type": "module",
+	"license": "Apache-2.0",
+	"main": "dist/index.js",
+	"types": "dist/index.d.ts",
+	"files": [
+		"README.md",
+		"dist/",
+		"package.json"
+	],
+	"scripts": {
+		"build": "tsc --noEmit && tsdown",
+		"test": "vitest --passWithNoTests",
+		"test:ci": "vitest run --passWithNoTests",
+		"tsc": "tsc",
+		"dry:run": "pnpm build && node dist/cli.js --yes",
+		"dry:run:prompt": "pnpm build && node dist/cli.js"
+	},
+	"devDependencies": {
+		"@types/node": "catalog:",
+		"@vitest/coverage-v8": "3.0.9",
+		"tsdown": "catalog:",
+		"typescript": "catalog:",
+		"vite": "catalog:",
+		"vitest": "catalog:"
+	},
+	"peerDependencies": {
+		"vite": "^6.0.0 || ^7.0.0"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"dependencies": {
+		"@clack/prompts": "0.10.1",
+		"neon-new": "workspace:*"
+	}
+}
